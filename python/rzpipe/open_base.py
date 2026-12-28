@@ -7,11 +7,14 @@ base class for new open objects from open_sync and open_async. Code derived from
 """
 
 import json
+import keyword
 import os
 import platform
+import re
 import sys
 import functools
 import signal
+from collections import namedtuple
 from contextlib import contextmanager
 import threading
 from shutil import which
@@ -47,10 +50,28 @@ def has_rzlang():
 
 
 def jo2po(jo):
-    from collections import namedtuple
+    def _normalize_key(key, seen):
+        if key == "class":
+            name = "klass"
+        else:
+            name = re.sub(r"[^0-9a-zA-Z_]", "_", key)
+            if not name or name[0].isdigit():
+                name = f"f_{name}"
+            elif name.startswith("_"):
+                name = f"f{name}"
+            if keyword.iskeyword(name):
+                name = f"{name}_"
+        base = name
+        idx = 1
+        while name in seen:
+            name = f"{base}_{idx}"
+            idx += 1
+        seen.add(name)
+        return name
 
     def _json_object_hook(d):
-        keys = [x.replace('.', '_') if x != 'class' else 'klass' for x in d.keys()]
+        seen = set()
+        keys = [_normalize_key(x, seen) for x in d.keys()]
         return namedtuple("X", keys)(*d.values())
 
     def json2obj(data):
@@ -89,13 +110,13 @@ class TimerTimeout(Exception):
 
 def raise_exception_on_thread(target_tid):
     import ctypes
-    tid = ctypes.c_long(target_tid)
+    tid = ctypes.c_ulong(target_tid)
     pyo = ctypes.py_object(TimerTimeout)
     ret = ctypes.pythonapi.PyThreadState_SetAsyncExc(tid, pyo)
     if ret == 0:
         raise ValueError(f"invalid thread id ({target_tid})")
     elif ret > 1:
-        ctypes.pythonapi.PyThreadState_SetAsyncExc(tid, 0)
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(tid, ctypes.c_void_p(0))
         raise SystemError("PyThreadState_SetAsyncExc failed")
 
 
@@ -201,35 +222,48 @@ class OpenBase(object):
         self._cmd_timeout_secs = timeout_secs
 
     def _cmd_pipe(self, cmd):
-        out = b""
-        cmd = cmd.strip().replace("\n", ";")
+        if "\x00" in cmd:
+            raise ValueError("command must not contain NUL bytes")
+        cmd = cmd.strip().replace("\r", "").replace("\n", ";")
+        chunks = []
         if os.name == "nt":
-            cmd = cmd.encode("utf-8")
+            cmd_bytes = cmd.encode("utf-8")
             windll.kernel32.WriteFile(
-                self.pipe[1], cmd, len(cmd), byref(cbWritten), None
+                self.pipe[1], cmd_bytes, len(cmd_bytes), byref(cbWritten), None
             )
             while True:
-                windll.kernel32.ReadFile(
+                ok = windll.kernel32.ReadFile(
                     self.pipe[1], chBuf, BUFSIZE, byref(cbRead), None
                 )
-                out += chBuf.value
-                if ord(chBuf[cbRead.value - 1]) == 0:
-                    if len(out) > 0 and out[-1] == 0:
-                        out = out[0:-1]
+                if not ok and windll.kernel32.GetLastError() != ERROR_MORE_DATA:
                     break
+                if cbRead.value == 0:
+                    break
+                chunk = chBuf.raw[: cbRead.value]
+                nul = chunk.find(b"\x00")
+                if nul != -1:
+                    chunks.append(chunk[:nul])
+                    break
+                chunks.append(chunk)
         else:
-            os.write(self.pipe[1], cmd.encode())
+            data = cmd.encode("utf-8")
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(self.pipe[1], view[written:])
+                if n <= 0:
+                    raise BrokenPipeError("ERROR: failed to write to rizin pipe")
+                written += n
             while True:
                 res = os.read(self.pipe[0], 4096)
-                if len(res) < 1:
+                if not res:
                     break
-                if res[-1] == b"\x00"[0]:
-                    out += res[0:-1]
-                else:
-                    out += res
-                if len(res) < 4096:
+                nul = res.find(b"\x00")
+                if nul != -1:
+                    chunks.append(res[:nul])
                     break
-        return out.decode("utf-8")
+                chunks.append(res)
+        return b"".join(chunks).decode("utf-8", errors="ignore")
 
     def _cmd_native(self, cmd):
         cmd = cmd.strip().replace("\n", ";")
@@ -253,29 +287,38 @@ class OpenBase(object):
             self._quit_process()
 
     def _quit_process(self):
-        if hasattr(self, "process"):
+        proc = getattr(self, "process", None)
+        if proc is not None:
             import subprocess
 
-            is_async = not isinstance(self.process, subprocess.Popen)
+            is_async = not isinstance(proc, subprocess.Popen)
             if not is_async:
                 for f in [
-                    self.process.stdin,
-                    self.process.stdout,
-                    self.process.stderr,
+                    proc.stdin,
+                    proc.stdout,
+                    proc.stderr,
                 ]:
                     if f is not None:
                         try:
                             f.close()
                         except OSError:
                             pass
-            self.process.kill()
-            self.process.wait()
-            delattr(self, "process")
+                try:
+                    proc.kill()
+                except (ProcessLookupError, OSError):
+                    pass
+                proc.wait()
+                delattr(self, "process")
+            else:
+                try:
+                    proc.kill()
+                except (ProcessLookupError, OSError):
+                    pass
+                delattr(self, "process")
 
-            if is_async:
-                import asyncio
-
-                asyncio.get_event_loop().run_until_complete(asyncio.sleep(0.1))
+    def _on_cmd_timeout(self):
+        """Terminate process/connection after a command timeout to prevent stale reads."""
+        self._quit_process()
 
     # rizin commands
     def cmd(self, cmd, **kwargs):
@@ -293,15 +336,16 @@ class OpenBase(object):
             return res.strip()
         return None
         """
-        with timeout_callback(self._cmd_timeout_secs):
-            try:
+        try:
+            with timeout_callback(self._cmd_timeout_secs):
                 res = self._cmd(cmd, **kwargs)
                 if res is not None:
                     if os.name == "nt":
                         res = res.replace("\r\n", "\n")
                     return res
-            except TimerTimeout:
-                raise TimeoutError(f"Timeout reached on cmd: '{cmd}'") from None
+        except TimerTimeout:
+            self._on_cmd_timeout()
+            raise TimeoutError(f"Timeout reached on cmd: '{cmd}'") from None
 
         return None
 

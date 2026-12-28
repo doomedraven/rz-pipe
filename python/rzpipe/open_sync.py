@@ -49,7 +49,12 @@ class open(OpenBase):
                 )
             self._cmd = self._cmd_tcp
             self.conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.conn.connect((r.group(1), int(r.group(2))))
+            try:
+                self.conn.connect((r.group(1), int(r.group(2))))
+            except BaseException:
+                self.conn.close()
+                self.conn = None
+                raise
         elif filename:
             self._cmd = self._cmd_process
             if rizin_home is not None:
@@ -309,17 +314,77 @@ class open(OpenBase):
             return fd
         return None
 
+    @staticmethod
+    def _close_process_pipes(proc):
+        for f in (
+            getattr(proc, "stdin", None),
+            getattr(proc, "stdout", None),
+            getattr(proc, "stderr", None),
+        ):
+            if f is not None and not getattr(f, "closed", False):
+                close = getattr(f, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except OSError:
+                        pass
+
+    def _quit_process(self):
+        super(open, self)._quit_process()
+        conn = getattr(self, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            self.conn = None
+
+    @staticmethod
+    def _write_all(stream, data):
+        view = memoryview(data)
+        total = len(view)
+        written = 0
+        while written < total:
+            chunk = data if written == 0 else view[written:]
+            try:
+                n = stream.write(chunk)
+            except BlockingIOError:
+                time.sleep(0.001)
+                continue
+            if n is None:
+                time.sleep(0.001)
+                continue
+            if not isinstance(n, int):
+                break
+            if n <= 0:
+                raise BrokenPipeError("ERROR: failed to write command to rizin stdin")
+            written += n
+        stream.flush()
+
     def _raise_cmd_eof(self, err, err_tail=None):
         buf = bytearray(err_tail) if err_tail else bytearray()
         self._drain_stderr_nonblocking(err, buf)
-        rc = self.process.poll()
+        proc = self.process
+        rc = proc.poll()
         if rc is None:
             try:
-                rc = self.process.wait(timeout=0.05)
-            except (TimeoutExpired, OSError, TypeError):
+                rc = proc.wait(timeout=0.05)
+            except TimeoutExpired:
+                try:
+                    proc.kill()
+                except (ProcessLookupError, OSError):
+                    pass
+                try:
+                    rc = proc.wait()
+                except (OSError, TypeError):
+                    pass
+            except (OSError, TypeError):
                 pass
             self._drain_stderr_nonblocking(err, buf)
         self.last_stderr = bytes(buf).decode("utf-8", errors="ignore") if buf else ""
+        self._close_process_pipes(proc)
+        if getattr(self, "process", None) is proc:
+            delattr(self, "process")
         raise BrokenPipeError(
             self._format_eof_error(
                 "ERROR: rizin process closed stdout unexpectedly",
@@ -334,11 +399,12 @@ class open(OpenBase):
         if not self.process.stdin:
             raise ValueError("self.process.stdin is None")
 
+        if "\x00" in cmd:
+            raise ValueError("command must not contain NUL bytes")
         if kwargs.get("echo_cmd"):
             print(f"\rrz exec: '{cmd}'")
-        cmd = cmd.strip().replace("\n", ";")
-        self.process.stdin.write((cmd + "\n").encode("utf8"))
-        self.process.stdin.flush()
+        cmd = cmd.strip().replace("\r", "").replace("\n", ";")
+        self._write_all(self.process.stdin, (cmd + "\n").encode("utf8"))
 
         stdo = self.process.stdout
         err = self.process.stderr
@@ -433,10 +499,13 @@ class open(OpenBase):
         return None
 
     def _cmd_tcp(self, cmd):
-        res = b""
-        self.conn.sendall(str.encode(cmd, "utf-8"))
-        data = self.conn.recv(512)
-        while data:
-            res += data
-            data = self.conn.recv(512)
-        return res.decode("utf-8", errors="ignore")
+        if getattr(self, "conn", None) is None:
+            raise BrokenPipeError("ERROR: rizin tcp connection is closed")
+        self.conn.sendall(cmd.encode("utf-8"))
+        chunks = []
+        while True:
+            data = self.conn.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks).decode("utf-8", errors="ignore")

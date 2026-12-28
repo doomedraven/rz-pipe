@@ -4,6 +4,7 @@ This script use code from rzpipe-async/open_p3.py script.
 
 """
 import asyncio
+import inspect
 import os
 import re
 import typing
@@ -11,7 +12,7 @@ from collections.abc import Iterable
 from contextlib import ContextDecorator
 from urllib.parse import quote, urlparse
 
-from .open_base import OpenBase, get_rizin_path
+from .open_base import OpenBase, TimerTimeout, get_rizin_path
 
 
 class open(OpenBase, ContextDecorator):
@@ -25,11 +26,166 @@ class open(OpenBase, ContextDecorator):
         self.close()
         return False
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.aclose()
+        return False
+
     def close(self):
-        if self._loop.is_running():
-            self._loop.stop()
-        if not self._loop.is_closed():
+        self._closed = True
+        try:
+            self._quit_process(send_quit=True)
+        finally:
+            if not self._loop.is_closed() and not self._loop.is_running():
+                pending = [t for t in asyncio.all_tasks(self._loop) if not t.done()]
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    self._loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+            if self._loop.is_running():
+                self._loop.stop()
+            if not self._loop.is_closed():
+                self._loop.close()
+
+    async def aclose(self):
+        self._closed = True
+        self._process_closed = True
+        proc = getattr(self, "process", None)
+        if proc is not None:
+            proc_loop = getattr(proc, "_loop", None) or getattr(
+                getattr(proc, "_transport", None), "_loop", None
+            )
+            running_loop = asyncio.get_running_loop()
+            if proc_loop is None or proc_loop is running_loop:
+                await self._terminate_process_async(proc, send_quit=True)
+            else:
+                self._quit_process(send_quit=False)
+        if not self._loop.is_running() and not self._loop.is_closed():
             self._loop.close()
+
+    def quit(self):
+        """Quit current rzpipe session and kill"""
+        self._quit_process(send_quit=True)
+
+    @staticmethod
+    async def _read_until_nul(stream):
+        chunks = []
+        while True:
+            try:
+                chunk = await stream.readuntil(b"\x00")
+            except asyncio.LimitOverrunError as exc:
+                if exc.consumed > 0:
+                    chunks.append(await stream.readexactly(exc.consumed))
+                else:
+                    data = await stream.read(65536)
+                    if not data:
+                        raise asyncio.IncompleteReadError(b"".join(chunks), None)
+                    chunks.append(data)
+                continue
+            chunks.append(chunk[:-1])
+            return b"".join(chunks)
+
+    async def _terminate_process_async(self, proc=None, send_quit=False):
+        if proc is None:
+            proc = getattr(self, "process", None)
+        if proc is None:
+            return
+        if getattr(self, "process", None) is proc:
+            delattr(self, "process")
+        try:
+            if send_quit and proc.returncode is None and proc.stdin is not None:
+                if proc.stdin.is_closing() is not True:
+                    try:
+                        proc.stdin.write(b"q\n")
+                        await proc.stdin.drain()
+                    except (OSError, RuntimeError):
+                        pass
+            if proc.stdin is not None:
+                try:
+                    if proc.stdin.is_closing() is not True:
+                        proc.stdin.close()
+                    wait_closed = getattr(proc.stdin, "wait_closed", None)
+                    if wait_closed is not None:
+                        await wait_closed()
+                except (OSError, RuntimeError):
+                    pass
+            if proc.returncode is None:
+                if send_quit:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        pass
+                if proc.returncode is None:
+                    try:
+                        proc.terminate()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await asyncio.wait_for(
+                            proc.wait(), timeout=2.0 if send_quit else 0.5
+                        )
+                    except asyncio.TimeoutError:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        await proc.wait()
+            else:
+                await proc.wait()
+        finally:
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+            await asyncio.sleep(0)
+
+    def _quit_process(self, send_quit=False):
+        self._process_closed = True
+        proc = getattr(self, "process", None)
+        if proc is None:
+            return
+        loop = getattr(self, "_loop", None)
+        if loop is not None and not loop.is_closed() and not loop.is_running():
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                loop.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True)
+                )
+            loop.run_until_complete(
+                self._terminate_process_async(proc, send_quit=send_quit)
+            )
+            return
+        if getattr(self, "process", None) is proc:
+            delattr(self, "process")
+        if getattr(proc, "returncode", None) is None:
+            try:
+                proc.terminate()
+            except (ProcessLookupError, OSError):
+                pass
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:
+                pass
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0 and os.name != "nt":
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
 
     def __init__(self, filename="", flags=None, rz_home=None, **kwargs):
         super(open, self).__init__(filename, flags, **kwargs)
@@ -38,14 +194,13 @@ class open(OpenBase, ContextDecorator):
             flags = []
 
         self.rz_home = rz_home
+        self._closed = False
+        self._process_closed = False
 
         if os.name == "nt":
             self._loop = asyncio.ProactorEventLoop()
-            asyncio.set_event_loop(self._loop)
         else:
-            watcher = asyncio.get_child_watcher()
             self._loop = asyncio.new_event_loop()
-            watcher.attach_loop(self._loop)
 
         self._async = True
 
@@ -58,7 +213,8 @@ class open(OpenBase, ContextDecorator):
             self._port = _tmp.port
 
         elif filename.startswith("ccall://"):
-            self._cmd_coro = self._cmd_native
+            self._async = False
+            self._cmd = self._cmd_native
             self.uri = filename[7:]
 
         elif filename.startswith("tcp://"):
@@ -84,6 +240,9 @@ class open(OpenBase, ContextDecorator):
         else:
             self._async = False
 
+        if self._async and "_cmd" in self.__dict__:
+            del self._cmd
+
     def _on_cmd_finished(self, future):
         """
         After a command is invoked this helper invokes the callback that is returned by the _cmd_*
@@ -98,20 +257,39 @@ class open(OpenBase, ContextDecorator):
             callback(result)
 
     def _cmd(self, cmd, **kwargs):
+        if self._closed or self._process_closed or self._loop.is_closed():
+            raise BrokenPipeError("ERROR: rizin process is not running")
         # Get callback, if available
         callback = kwargs.get("callback")
-        future = asyncio.Future(loop=self._loop)
+        future = self._loop.create_future()
         future.add_done_callback(self._on_cmd_finished)
 
         task = self._loop.create_task(self._cmd_coro(cmd, future, callback))
 
         # Create and start a new task (coroutine)
-        self._loop.run_until_complete(task)
+        try:
+            if self._cmd_timeout_secs > 0:
+                try:
+                    return self._loop.run_until_complete(
+                        asyncio.wait_for(task, timeout=self._cmd_timeout_secs)
+                    )
+                except asyncio.TimeoutError:
+                    raise TimerTimeout() from None
+            self._loop.run_until_complete(task)
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                try:
+                    self._loop.run_until_complete(task)
+                except BaseException:
+                    pass
+            raise
         return task.result() if task else None
 
     async def _cmd_process(self, cmd, future, callback):
         if not hasattr(self, "process"):
-            rz_path = get_rizin_path()
+            if self._process_closed:
+                raise BrokenPipeError("ERROR: rizin process is not running")
             if self.rz_home is not None:
                 if not os.path.isdir(self.rz_home):
                     raise Exception(
@@ -120,44 +298,56 @@ class open(OpenBase, ContextDecorator):
                 rz_path = os.path.join(self.rz_home, "rizin")
                 if os.name == "nt":
                     rz_path += ".exe"
-
+            else:
+                rz_path = get_rizin_path()
 
             # Init the process
             self.process = await asyncio.create_subprocess_exec(
                 rz_path,
                 *self._process_start_cmd,
-                shell=False,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                loop=self._loop
             )
 
-            await self.process.stdout.read(1)  # Reads initial \x00
+            # Reads any startup banners and the initial \x00
+            try:
+                await self._read_until_nul(self.process.stdout)
+            except asyncio.IncompleteReadError:
+                await self._terminate_process_async(self.process, send_quit=False)
+                self._process_closed = True
+                raise BrokenPipeError(
+                    "ERROR: rizin exited before initializing pipe"
+                ) from None
+            except BaseException:
+                await self._terminate_process_async(self.process, send_quit=False)
+                self._process_closed = True
+                raise
 
-        normalized_cmd = cmd.strip().replace("\n", ";")
-        self.process.stdin.write(bytes(normalized_cmd + "\n", "utf-8"))
+        if "\x00" in cmd:
+            raise ValueError("command must not contain NUL bytes")
+        normalized_cmd = cmd.strip().replace("\r", "").replace("\n", ";")
+        try:
+            self.process.stdin.write((normalized_cmd + "\n").encode("utf-8"))
+            await self.process.stdin.drain()
+            raw = await self._read_until_nul(self.process.stdout)
+        except (BrokenPipeError, ConnectionResetError, asyncio.IncompleteReadError):
+            await self._terminate_process_async(self.process, send_quit=False)
+            self._process_closed = True
+            raise BrokenPipeError(
+                "ERROR: rizin process closed stdout unexpectedly"
+            ) from None
 
-        buffer = []
-        while True:
-            # foo = self.process.stdout.read(1)
-            char = await self.process.stdout.read(1)
-            if char == b"\x00":
-                break
-            if len(char) < 1:
-                return None
-            buffer.append(char)
-
-        decoded_buffer = b"".join(buffer).decode("utf-8")
-        future.set_result((decoded_buffer, callback))
+        decoded_buffer = raw.decode("utf-8", errors="ignore")
+        if future is not None and not future.done():
+            future.set_result((decoded_buffer, callback))
         return decoded_buffer
 
     async def _cmd_http(self, cmd, future, callback):
+        writer = None
         try:
             quoted_cmd = quote(cmd)
 
-            reader, writer = await asyncio.open_connection(
-                self._host, self._port, loop=self._loop
-            )
+            reader, writer = await asyncio.open_connection(self._host, self._port)
 
             message = "\n\r".join(
                 [
@@ -171,12 +361,13 @@ class open(OpenBase, ContextDecorator):
             ).encode()
 
             writer.write(message)
-            data = await reader.read(512)
-            res = [data]
-            while data:
-                data = await reader.read(512)
+            await writer.drain()
+            res = []
+            while True:
+                data = await reader.read(4096)
+                if not data:
+                    break
                 res.append(data)
-            writer.close()
 
             res = b"".join(res)
 
@@ -188,32 +379,50 @@ class open(OpenBase, ContextDecorator):
                     break
                 start += len(x) + 1  # +1 because we must be count '\n'
             res = res[start:].decode("utf-8", errors="ignore")
-            future.set_result((res, callback))
+            if future is not None and not future.done():
+                future.set_result((res, callback))
             return res
 
         except Exception as e:
-            future.set_result((str(e), callback))
+            if future is not None and not future.done():
+                future.set_result((str(e), callback))
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
 
     async def _cmd_tcp(self, cmd, future, callback):
+        writer = None
         try:
-            reader, writer = await asyncio.open_connection(
-                self._host, self._port, loop=self._loop
-            )
+            reader, writer = await asyncio.open_connection(self._host, self._port)
 
             writer.write(cmd.encode("utf-8"))
-            data = await reader.read(512)
+            await writer.drain()
 
-            res = [data]
-            while data:
+            res = []
+            while True:
+                data = await reader.read(4096)
+                if not data:
+                    break
                 res.append(data)
-                data = await reader.read(512)
             res = b"".join(res).decode("utf-8", errors="ignore")
-            future.set_result((res, callback))
-            writer.close()
+            if future is not None and not future.done():
+                future.set_result((res, callback))
             return res
 
         except Exception as e:
-            future.set_result((str(e), callback))
+            if future is not None and not future.done():
+                future.set_result((str(e), callback))
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
 
     def wait(self, task: typing.Union[asyncio.Task, asyncio.Future]):
         """
@@ -222,9 +431,32 @@ class open(OpenBase, ContextDecorator):
         :param task:
         :return:
         """
-        tasks = task
-        if not isinstance(task, Iterable):
+        if task is None:
+            return None
+        if (
+            isinstance(task, (asyncio.Future, str, bytes))
+            or inspect.isawaitable(task)
+            or not isinstance(task, Iterable)
+        ):
             tasks = [task]
+        else:
+            tasks = list(task)
+
+        pending = []
+        for item in tasks:
+            if isinstance(item, asyncio.Future):
+                pending.append(item)
+            elif inspect.isawaitable(item):
+                if self._loop.is_running():
+                    pending.append(asyncio.ensure_future(item))
+                else:
+                    pending.append(self._loop.create_task(item))
+
+        if not pending:
+            return None
 
         if self._loop.is_running():
-            asyncio.wait(tasks, loop=self._loop)
+            return asyncio.wait(pending)
+        if self._loop.is_closed():
+            raise RuntimeError("Event loop is closed")
+        return self._loop.run_until_complete(asyncio.wait(pending))
