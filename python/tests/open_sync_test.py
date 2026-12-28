@@ -586,3 +586,25 @@ def test_open_with_stderr_devnull():
             assert rz.cmd("i") == "ok"
             assert rz.cmd("i", ret_stderr=True) == "ok"
             assert rz.last_stderr == ""
+
+
+def test_cmd_ret_stderr_preserves_full_stderr_beyond_64k_on_final_drain():
+    """
+    When stdout already delivers the NUL terminator with >64 KiB queued on stderr,
+    ret_stderr=True must preserve all drained stderr chunks while keeping last_stderr
+    bounded to _MAX_STDERR_BYTES (64 KiB).
+    """
+    instance = create_mock_open_instance()
+    instance.process.stdout = MockPipe([b"out\x00"])
+    instance.process.stderr = MockPipe([b"F" + b"x" * 65535, b"!"])
+
+    out = instance._cmd_process("cmd", ret_stderr=True)
+    assert out == "outF" + "x" * 65535 + "!"
+    assert instance.last_stderr == "x" * 65535 + "!"
+
+    instance_no_ret = create_mock_open_instance()
+    instance_no_ret.process.stdout = MockPipe([b"out\x00"])
+    instance_no_ret.process.stderr = MockPipe([b"F" + b"x" * 65535, b"!"])
+
+    assert instance_no_ret._cmd_process("cmd", ret_stderr=False) == "out"
+    assert instance_no_ret.last_stderr == "x" * 65535 + "!"

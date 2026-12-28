@@ -98,7 +98,7 @@ class open(OpenBase):
             del buf[: len(buf) - cls._MAX_STDERR_BYTES]
 
     @classmethod
-    def _drain_stderr_nonblocking(cls, err, buf=None, max_drain=None):
+    def _drain_stderr_nonblocking(cls, err, buf=None, max_drain=None, chunks=None):
         if err is None:
             return True
         if max_drain is None:
@@ -118,6 +118,8 @@ class open(OpenBase):
             drained += len(chunk)
             if buf is not None:
                 cls._append_stderr_tail(buf, chunk)
+            if chunks is not None:
+                chunks.append(chunk)
         return eof
 
     def _wait_startup_ready(self):
@@ -372,12 +374,9 @@ class open(OpenBase):
                 if idx != -1:
                     chunks.append(foo[:idx])
                     if err is not None and not err_eof:
-                        extra = bytearray()
-                        self._drain_stderr_nonblocking(err, extra)
-                        if extra:
-                            self._append_stderr_tail(err_tail, extra)
-                            if ret_stderr:
-                                chunks.append(bytes(extra))
+                        self._drain_stderr_nonblocking(
+                            err, err_tail, chunks=chunks if ret_stderr else None
+                        )
                     break
                 chunks.append(foo)
 
