@@ -120,10 +120,11 @@ def test_cmd_process_eof_waits_for_exit_code_and_truncates_stderr():
     Ensure EOF falls back to bounded wait() when poll() is None and keeps tail of large stderr.
     """
     instance = create_mock_open_instance()
-    instance.process.stdout = MockPipe([b""])
-    instance.process.stderr = MockPipe([b"A" * 5000 + b"TAIL_MARKER\n"])
-    instance.process.poll.return_value = None
-    instance.process.wait.return_value = -9
+    proc = instance.process
+    proc.stdout = MockPipe([b""])
+    proc.stderr = MockPipe([b"A" * 5000 + b"TAIL_MARKER\n"])
+    proc.poll.return_value = None
+    proc.wait.return_value = -9
 
     with pytest.raises(BrokenPipeError) as exc_info:
         instance._cmd_process("px 1")
@@ -132,7 +133,8 @@ def test_cmd_process_eof_waits_for_exit_code_and_truncates_stderr():
     assert "exit code -9" in msg
     assert "TAIL_MARKER" in msg
     assert len(msg) <= 4200
-    instance.process.wait.assert_called_once()
+    proc.wait.assert_called_once()
+    assert not hasattr(instance, "process")
 
 
 def test_open_startup_nonblocking_failure_cleans_up():
@@ -494,3 +496,219 @@ def test_cmd_process_ret_stderr_drain_on_nul_and_embedded_nul():
             assert rz.cmd("ping") == "synced"
             assert rz.cmd("close_err", ret_stderr=True) == "after_close"
             assert rz.cmd("ping", ret_stderr=True) == "synced"
+
+
+def test_cmd_process_short_write_loops_until_complete():
+    """
+    Unbuffered RawIOBase stdin (bufsize=0) may return short writes; _cmd_process
+    must loop until the entire command payload is written.
+    """
+    class ShortWritePipe:
+        def __init__(self, step=3, fail_zero=False):
+            self.step = step
+            self.fail_zero = fail_zero
+            self.written = bytearray()
+            self.calls = 0
+            self.flushed = False
+            self.closed = False
+
+        def write(self, data):
+            self.calls += 1
+            if self.fail_zero:
+                return 0
+            if self.calls == 2:
+                return None
+            if self.calls == 3:
+                raise BlockingIOError()
+            chunk = bytes(data[: self.step])
+            self.written.extend(chunk)
+            return len(chunk)
+
+        def flush(self):
+            self.flushed = True
+
+        def close(self):
+            self.closed = True
+
+    instance = create_mock_open_instance()
+    short_stdin = ShortWritePipe(step=3)
+    instance.process.stdin = short_stdin
+    instance.process.stdout = MockPipe([b"ok\x00"])
+    instance.process.stderr = MockPipe([])
+
+    assert instance._cmd_process("abcdefghij") == "ok"
+    assert bytes(short_stdin.written) == b"abcdefghij\n"
+    assert short_stdin.calls > 4
+    assert short_stdin.flushed
+
+    instance_zero = create_mock_open_instance()
+    instance_zero.process.stdin = ShortWritePipe(fail_zero=True)
+    instance_zero.process.stdout = MockPipe([b"ok\x00"])
+    instance_zero.process.stderr = MockPipe([])
+    with pytest.raises(BrokenPipeError, match=r"failed to write"):
+        instance_zero._cmd_process("i")
+
+
+def test_cmd_process_sanitizes_cr_and_rejects_nul():
+    """
+    _cmd_process must reject embedded NUL bytes and strip CR before writing to stdin.
+    """
+    written = []
+
+    class CaptureStdin:
+        def write(self, data):
+            b = bytes(data)
+            written.append(b)
+            return len(b)
+
+        def flush(self):
+            pass
+
+    instance = create_mock_open_instance()
+    instance.process.stdin = CaptureStdin()
+    instance.process.stdout = MockPipe([b"ok\x00", b"ok2\x00"])
+    instance.process.stderr = MockPipe([])
+
+    assert instance._cmd_process("i\r\npd 1\r") == "ok"
+    assert instance._cmd_process("px\r 4") == "ok2"
+    assert written == [b"i;pd 1\n", b"px 4\n"]
+
+    with pytest.raises(ValueError, match=r"NUL"):
+        instance._cmd_process("i\x00!evil")
+    assert len(written) == 2
+
+
+def test_cmd_tcp_chunks_and_quit_closes_socket():
+    """
+    _cmd_tcp must join chunks cleanly without O(N^2) concatenation and quit()
+    must close self.conn and make subsequent calls fail cleanly.
+    """
+    class FakeSocket:
+        def __init__(self, chunks):
+            self.chunks = list(chunks)
+            self.sent = []
+            self.closed = False
+            self.connected_to = None
+
+        def connect(self, addr):
+            self.connected_to = addr
+
+        def sendall(self, data):
+            self.sent.append(data)
+
+        def recv(self, size):
+            if self.chunks:
+                return self.chunks.pop(0)
+            return b""
+
+        def close(self):
+            self.closed = True
+
+    payload_chunks = [b"chunk-" + str(i).encode("ascii") + b"\n" for i in range(64)]
+    fake_sock = FakeSocket(payload_chunks + [b""])
+
+    with patch.object(open_sync.socket, "socket", return_value=fake_sock):
+        with open_sync.open("tcp://127.0.0.1:9080") as rz:
+            assert fake_sock.connected_to == ("127.0.0.1", 9080)
+            res = rz.cmd("aflj")
+            assert res == b"".join(payload_chunks).decode("utf-8")
+            assert fake_sock.sent == [b"aflj"]
+        # Context exit must have closed the socket and cleared self.conn
+        assert fake_sock.closed
+        assert rz.conn is None
+        # Double quit is idempotent and further cmd() raises BrokenPipeError
+        rz.quit()
+        with pytest.raises(BrokenPipeError, match=r"closed"):
+            rz.cmd("i")
+
+    # Failed connect must not leak the socket
+    failing_sock = MagicMock()
+    failing_sock.connect.side_effect = ConnectionRefusedError("refused")
+    with patch.object(open_sync.socket, "socket", return_value=failing_sock):
+        with pytest.raises(ConnectionRefusedError):
+            open_sync.open("tcp://127.0.0.1:9080")
+    failing_sock.close.assert_called_once()
+
+
+def test_cmd_eof_hung_child_kills_reaps_and_closes_pipes():
+    """
+    If the child closes stdout without exiting within 0.05s, _raise_cmd_eof()
+    must kill and reap it and close all pipes even without a context manager.
+    """
+    spawned = []
+    real_popen = subprocess.Popen
+
+    script = (
+        "import os, sys, time; "
+        "sys.stdout.buffer.write(b'\\x00'); sys.stdout.buffer.flush(); "
+        "sys.stdin.buffer.readline(); "
+        "sys.stderr.buffer.write(b'about to hang\\n'); sys.stderr.buffer.flush(); "
+        "os.close(1); "
+        "time.sleep(30)"
+    )
+
+    def fake_popen(cmd, **kwargs):
+        proc = real_popen([sys.executable, "-c", script], **kwargs)
+        spawned.append(proc)
+        return proc
+
+    with patch.object(open_sync, "Popen", side_effect=fake_popen):
+        rz = open_sync.open("dummy")
+        with pytest.raises(BrokenPipeError, match=r"about to hang"):
+            rz.cmd("hang_eof")
+        assert not hasattr(rz, "process")
+        with pytest.raises(BrokenPipeError, match=r"not running"):
+            rz.cmd("i")
+
+    assert len(spawned) == 1
+    proc = spawned[0]
+    assert proc.poll() is not None
+    assert proc.stdin.closed
+    assert proc.stdout.closed
+    assert proc.stderr.closed
+
+
+def test_cmd_timeout_terminates_process_and_prevents_stale_reads():
+    """
+    On TimerTimeout during _cmd_process(), the child must be terminated/reaped so
+    subsequent cmd() calls cannot silently read stale bytes from the interrupted command.
+    """
+    spawned = []
+    real_popen = subprocess.Popen
+
+    script = (
+        "import sys, time\n"
+        "sys.stdout.buffer.write(b'\\x00')\n"
+        "sys.stdout.buffer.flush()\n"
+        "for line in sys.stdin.buffer:\n"
+        "    cmd = line.strip()\n"
+        "    if cmd == b'slow':\n"
+        "        time.sleep(5.0)\n"
+        "        sys.stdout.buffer.write(b'STALE_OUTPUT\\x00')\n"
+        "        sys.stdout.buffer.flush()\n"
+        "    else:\n"
+        "        sys.stdout.buffer.write(b'FRESH\\x00')\n"
+        "        sys.stdout.buffer.flush()\n"
+    )
+
+    def fake_popen(cmd, **kwargs):
+        proc = real_popen([sys.executable, "-c", script], **kwargs)
+        spawned.append(proc)
+        return proc
+
+    with patch.object(open_sync, "Popen", side_effect=fake_popen):
+        with open_sync.open("dummy", cmd_timeout_secs=0.1) as rz:
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match=r"Timeout reached on cmd: 'slow'"):
+                rz.cmd("slow")
+            assert time.monotonic() - t0 < 2.0
+            assert not hasattr(rz, "process")
+            with pytest.raises(BrokenPipeError, match=r"not running"):
+                rz.cmd("fresh")
+
+    assert len(spawned) == 1
+    proc = spawned[0]
+    assert proc.poll() is not None
+    assert proc.stdin.closed
+    assert proc.stdout.closed
+    assert proc.stderr.closed
